@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import collections.abc as cabc
+import warnings
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from enum import IntEnum, auto
@@ -27,6 +28,31 @@ from deltakit_circuit._qubit_identifiers import Coordinate, Qubit, T, U
 from deltakit_circuit._qubit_mapping import default_qubit_mapping
 from deltakit_circuit.gates._abstract_gates import OneQubitMeasurementGate
 from deltakit_circuit.gates._measurement_gates import MPP, _MeasurementGate
+
+
+def _used_qubit_indices(stim_circuit: stim.Circuit) -> set[int]:
+    """Collect the indices of the qubits that the circuit's instructions target.
+
+    QUBIT_COORDS instructions are skipped. Repeat blocks are visited once and
+    are not unrolled.
+
+    Args:
+        stim_circuit: The circuit to scan.
+
+    Returns:
+        The indices of all targeted qubits.
+    """
+    used: set[int] = set()
+    for instruction in stim_circuit:
+        if isinstance(instruction, stim.CircuitRepeatBlock):
+            used |= _used_qubit_indices(instruction.body_copy())
+        elif instruction.name != "QUBIT_COORDS":
+            used.update(
+                target.qubit_value
+                for target in instruction.targets_copy()
+                if target.qubit_value is not None
+            )
+    return used
 
 
 class _Comparable(Protocol):  # pylint: disable=too-few-public-methods
@@ -603,6 +629,12 @@ class Circuit(Generic[T]):  # pylint: disable=too-many-public-methods
         InstructionNotImplemented
             If instruction cannot be parsed.
 
+        Warns
+        -----
+        UserWarning
+            If some, but not all, qubits used by the circuit have QUBIT_COORDS.
+            Integer qubit identifiers are then used for all qubits.
+
         Examples
         --------
         >>> import deltakit_stim as stim
@@ -628,14 +660,29 @@ class Circuit(Generic[T]):  # pylint: disable=too-many-public-methods
             ])
         ], iterations=1)
         """
-        qubit_mapping = (
-            {
+        if qubit_mapping is None:
+            coordinates = stim_circuit.get_final_qubit_coordinates()
+            if coordinates and (
+                missing := sorted(
+                    _used_qubit_indices(stim_circuit) - coordinates.keys()
+                )
+            ):
+                # Qubits with and without coordinates would get unique
+                # identifiers of different types (Coordinate and int), which a
+                # circuit does not allow. Use integer identifiers for all qubits.
+                warnings.warn(
+                    f"Qubits {missing} have no QUBIT_COORDS, but other qubits do. "
+                    "Integer qubit identifiers are used for all qubits and the "
+                    "coordinates are not kept. Add QUBIT_COORDS for every qubit "
+                    "to keep the coordinates.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                coordinates = {}
+            qubit_mapping = {
                 index: Qubit(Coordinate(*coords), index)
-                for index, coords in stim_circuit.get_final_qubit_coordinates().items()
+                for index, coords in coordinates.items()
             }
-            if qubit_mapping is None
-            else qubit_mapping
-        )
 
         layers: list[Layer] = []
         for instruction in stim_circuit:
